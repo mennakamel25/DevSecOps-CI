@@ -1,0 +1,147 @@
+# Reusable tests for my-admin, called by pr-checks.yml (the PR's code) and dev.yml
+# (the whole dev branch after a merge).
+#
+# Test files in .github/quarantined-tests.txt never run on a PR (so they can not block a
+# merge); after a merge they run in their own job that reports and never fails.
+name: tests
+
+on:
+  workflow_call:
+    inputs:
+      base-sha:
+        description: Lint / format only the files changed since this commit
+        type: string
+        default: ""
+      quarantine:
+        description: Also run the quarantined tests (report only)
+        type: boolean
+        default: false
+
+permissions: {}
+
+env:
+  NODE_VERSION: "22"
+  PNPM_VERSION: 9.15.9
+
+jobs:
+  lint:
+    name: ESLint + Prettier (changed files)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/nexus-login
+        with:
+          vault-url: ${{ vars.VAULT_ADDR }}
+          vault-role: myapp-read
+          docker: "false"
+          npm: "true"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: pnpm install (through Nexus npm-group)
+        run: |
+          npm install -g "pnpm@$PNPM_VERSION" --no-audit --no-fund
+          pnpm install --frozen-lockfile
+
+      - name: Lint + format the changed files
+        env:
+          BASE_SHA: ${{ inputs.base-sha }}
+        run: |
+          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "::notice::no base commit, skipping"
+            exit 0
+          fi
+          .github/scripts/lint-changed.sh "$BASE_SHA"
+
+  test:
+    name: Vitest (browser) + build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/nexus-login
+        with:
+          vault-url: ${{ vars.VAULT_ADDR }}
+          vault-role: myapp-read
+          docker: "false"
+          npm: "true"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: pnpm install (through Nexus npm-group)
+        run: |
+          npm install -g "pnpm@$PNPM_VERSION" --no-audit --no-fund
+          pnpm install --frozen-lockfile
+
+      - name: Chromium for the browser tests
+        run: pnpm exec playwright install chromium --with-deps
+
+      - name: Vitest
+        run: |
+          excludes=()
+          while IFS= read -r f; do
+            excludes+=(--exclude "$f")
+          done < <(grep -vE '^\s*(#|$)' .github/quarantined-tests.txt)
+          pnpm exec vitest run --browser.headless "${excludes[@]}"
+
+      # Type check + production build (the real image, with the dev VITE_* values, is built in dev.yml)
+      - name: Build
+        run: pnpm run build
+
+  quarantine:
+    name: Quarantined tests (report only)
+    if: inputs.quarantine
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/nexus-login
+        with:
+          vault-url: ${{ vars.VAULT_ADDR }}
+          vault-role: myapp-read
+          docker: "false"
+          npm: "true"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - run: |
+          npm install -g "pnpm@$PNPM_VERSION" --no-audit --no-fund
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install chromium --with-deps
+
+      - name: Quarantined tests
+        run: |
+          mapfile -t files < <(grep -vE '^\s*(#|$)' .github/quarantined-tests.txt)
+          [ "${#files[@]}" -gt 0 ] || exit 0
+          if pnpm exec vitest run --browser.headless "${files[@]}"; then
+            echo "::notice::All quarantined tests pass now. Remove them from .github/quarantined-tests.txt."
+          else
+            echo "::warning::Quarantined tests still fail (expected; this never blocks a deploy)."
+          fi

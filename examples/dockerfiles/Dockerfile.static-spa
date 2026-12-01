@@ -1,0 +1,28 @@
+# my-web image: Vite build -> static files served by an unprivileged nginx (port 8080).
+# Built by CI once per environment (VITE_* values are baked into the JS bundle) and run
+# by the MyApp docker-compose behind the host nginx.
+# REGISTRY: CI pulls base images through Nexus; a local `docker build` uses Docker Hub.
+ARG REGISTRY=docker.io
+
+FROM ${REGISTRY}/library/node:22-bookworm-slim AS build
+WORKDIR /app
+COPY package.json package-lock.json ./
+# CI passes its Nexus .npmrc as a BuildKit secret: packages come through npm-group.
+RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
+    npm ci --no-audit --no-fund
+COPY . .
+# VITE_* values come from Vault (secret/myapp/<env>/web) as a BuildKit secret, so they
+# are never stored in an image layer. Vite reads .env.production.local in production mode.
+RUN --mount=type=secret,id=viteenv,target=/app/.env.production.local,required=false \
+    npm run build
+
+FROM ${REGISTRY}/nginxinc/nginx-unprivileged:stable-alpine
+# Security fixes the base image does not have yet.
+USER root
+RUN apk upgrade --no-cache
+USER 101
+COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist /usr/share/nginx/html
+EXPOSE 8080
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+  CMD ["wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]

@@ -1,0 +1,45 @@
+# /etc/nginx/sites-available/myapp  (one server block per public name; certbot adds TLS)
+# Replace the names with yours.
+
+server {
+    listen 80;
+    server_name dev.myapp.example;            # my-web
+    location / { proxy_pass http://127.0.0.1:8081; include /etc/nginx/proxy_params; }
+}
+
+server {
+    listen 80;
+    server_name admin.dev.myapp.example;      # my-admin
+    location / { proxy_pass http://127.0.0.1:8082; include /etc/nginx/proxy_params; }
+}
+
+server {
+    listen 80;
+    server_name api.dev.myapp.example;        # my-api (with WebSocket for socket.io)
+    client_max_body_size 200m;
+    location / {
+        proxy_pass http://127.0.0.1:5001;
+        include /etc/nginx/proxy_params;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 300;
+    }
+}
+
+server {
+    listen 80;
+    server_name ssr.dev.myapp.example;        # my-ssr (SSR)
+    location / { proxy_pass http://127.0.0.1:8083; include /etc/nginx/proxy_params; }
+}
+
+server {
+    listen 80;
+    server_name worker.dev.myapp.example;    # my-worker API
+    client_max_body_size 500m;                  # textbook PDFs
+    location / {
+        proxy_pass http://127.0.0.1:9221;
+        include /etc/nginx/proxy_params;
+        proxy_read_timeout 600;
+    }
+}

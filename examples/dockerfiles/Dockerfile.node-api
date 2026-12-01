@@ -1,0 +1,31 @@
+# Same Node version as "engines" in package.json.
+# REGISTRY: CI pulls the base image through Nexus (nexus.example.com/docker-group);
+# a local `docker build` keeps using Docker Hub.
+ARG REGISTRY=docker.io
+FROM ${REGISTRY}/library/node:22.12.0-bookworm-slim
+
+WORKDIR /app
+ENV NODE_ENV=production
+
+COPY package.json package-lock.json ./
+# CI passes its Nexus .npmrc as a BuildKit secret: packages come through npm-group.
+RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
+    npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
+
+COPY index.js ./
+COPY src ./src
+
+# Security fixes the base image does not have yet, and no npm/corepack at runtime
+# (the app is started with node; npm only adds packages the scanners flag).
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/* \
+      /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+      /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
+
+# The app writes uploads under the working directory.
+RUN mkdir uploads && chown node:node uploads
+USER node
+
+# No .env in the image: configuration comes from the container environment / Vault.
+CMD ["node", "index.js"]

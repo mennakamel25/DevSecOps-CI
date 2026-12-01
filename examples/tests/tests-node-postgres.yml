@@ -1,0 +1,129 @@
+# Reusable tests for my-api, called by pr-checks.yml (the PR's code) and dev.yml
+# (the whole dev branch after a merge).
+#
+# Every test file runs against a fresh Postgres with all migrations applied, except the
+# files in .github/quarantined-tests.txt: those never run on a PR (so they can not block
+# a merge); after a merge they run in their own job that reports and never fails.
+name: tests
+
+on:
+  workflow_call:
+    inputs:
+      base-sha:
+        description: Not used by the API tests (kept so every repo has the same interface)
+        type: string
+        default: ""
+      quarantine:
+        description: Also run the quarantined tests (report only)
+        type: boolean
+        default: false
+
+permissions: {}
+
+env:
+  NEXUS: nexus.example.com
+  MIRROR: nexus.example.com/docker-group
+  NODE_VERSION: 22.12.0
+  # Test database (a throw-away container on the runner; not a secret)
+  PGHOST: 127.0.0.1
+  PGPORT: "5432"
+  PGUSER: ci
+  PGPASSWORD: ci-only-password  # gitleaks:allow (throw-away test DB)
+  PGDATABASE: myapp_test
+  # Dummy values the app refuses to start without. Test-only, never used anywhere else.
+  JWT_SECRET: ci-test-jwt-secret-not-real-0123456789abcdef  # gitleaks:allow (test-only)
+  APP_SECRET: ci-test-app-secret-not-real-0123456789  # gitleaks:allow (test-only)
+  NODE_ENV: test
+  ENV_FILE: /dev/null
+
+jobs:
+  test:
+    name: API tests (node --test + Postgres)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/nexus-login
+        with:
+          vault-url: ${{ vars.VAULT_ADDR }}
+          vault-role: myapp-read
+          npm: "true"
+
+      - name: Postgres 16
+        run: |
+          docker run -d --name pg -p 5432:5432 \
+            -e POSTGRES_USER="$PGUSER" -e POSTGRES_PASSWORD="$PGPASSWORD" -e POSTGRES_DB="$PGDATABASE" \
+            "$MIRROR/library/postgres:16" > /dev/null
+          for _ in $(seq 1 30); do
+            docker exec pg pg_isready -U "$PGUSER" -d "$PGDATABASE" > /dev/null 2>&1 && exit 0
+            sleep 2
+          done
+          docker logs pg
+          exit 1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: npm ci (through Nexus npm-group)
+        run: npm ci --no-audit --no-fund
+
+      - name: Migrations
+        run: npm run migrate
+
+      - name: Tests
+        run: .github/scripts/run-tests.sh
+
+  quarantine:
+    name: Quarantined tests (report only)
+    if: inputs.quarantine
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/nexus-login
+        with:
+          vault-url: ${{ vars.VAULT_ADDR }}
+          vault-role: myapp-read
+          npm: "true"
+
+      - name: Postgres 16
+        run: |
+          docker run -d --name pg -p 5432:5432 \
+            -e POSTGRES_USER="$PGUSER" -e POSTGRES_PASSWORD="$PGPASSWORD" -e POSTGRES_DB="$PGDATABASE" \
+            "$MIRROR/library/postgres:16" > /dev/null
+          for _ in $(seq 1 30); do
+            docker exec pg pg_isready -U "$PGUSER" -d "$PGDATABASE" > /dev/null 2>&1 && exit 0
+            sleep 2
+          done
+          exit 1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+      - run: npm run migrate
+
+      - name: Quarantined tests
+        run: |
+          if .github/scripts/run-tests.sh quarantine; then
+            echo "::notice::All quarantined tests pass now. Remove them from .github/quarantined-tests.txt."
+          else
+            echo "::warning::Quarantined tests still fail (expected; this never blocks a deploy)."
+          fi

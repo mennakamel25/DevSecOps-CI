@@ -1,0 +1,160 @@
+# MyApp: the whole project on one server, one Docker network.
+#   /opt/myapp/docker-compose.yml   this file
+#   /opt/myapp/.env                 server settings, set once by DevOps (see .env.example)
+#   /opt/myapp/tags.env             the image tag (git sha) of each service, written by deploy.sh
+#   /opt/myapp/env/worker.env      the worker settings, written by CI from Vault
+#
+# Each repository deploys only its own service: deploy.sh <service> -> pull + up --wait.
+# Images: nexus.example.com/docker-hosted/myapp/<service>/<env>:<git sha>
+# Ports are published on BIND_ADDR (default 127.0.0.1: only the host nginx reaches them).
+# A server with no domain yet: BIND_ADDR=0.0.0.0 in .env, open the ports in the firewall,
+# and use http://<server IP>:<port> until there is a domain + TLS.
+name: myapp
+
+x-hardening: &hardening
+  restart: unless-stopped
+  init: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+services:
+  # ---------------------------------------------------------------- my-api
+  # Reads its own settings from Vault at start (AppRole), runs the migrations, then serves.
+  api:
+    <<: *hardening
+    image: ${REGISTRY:?}/myapp/api/${ENVIRONMENT:?}:${API_TAG:-unset}
+    environment:
+      VAULT_ADDR: ${VAULT_ADDR:?}
+      VAULT_SECRET_PATH: ${API_VAULT_SECRET_PATH:?}
+      VAULT_ROLE_ID: ${API_VAULT_ROLE_ID:?}
+      VAULT_SECRET_ID: ${API_VAULT_SECRET_ID:?}
+      TZ: ${TZ:-UTC}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${API_HOST_PORT:-5001}:${API_PORT:-5001}"
+    volumes:
+      - ${API_UPLOADS_DIR:-./data/api-uploads}:/app/uploads
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # PostgreSQL on the host: PGHOST=host.docker.internal
+    read_only: true
+    tmpfs: [/tmp]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:${API_PORT:-5001}/api/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 90s
+    deploy:
+      resources:
+        limits: { cpus: "2.0", memory: 2G }
+
+  # ---------------------------------------------------------------- my-web
+  web:
+    <<: *hardening
+    image: ${REGISTRY:?}/myapp/web/${ENVIRONMENT:?}:${WEB_TAG:-unset}
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${WEB_HOST_PORT:-8081}:8080"
+    read_only: true
+    tmpfs: [/tmp]
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 128M }
+
+  # -------------------------------------------------------------- my-admin
+  admin:
+    <<: *hardening
+    image: ${REGISTRY:?}/myapp/admin/${ENVIRONMENT:?}:${ADMIN_TAG:-unset}
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${ADMIN_HOST_PORT:-8082}:8080"
+    read_only: true
+    tmpfs: [/tmp]
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 128M }
+
+  # ------------------------------------------------------------- my-ssr
+  # TanStack Start (SSR, nitro node-server). VITE_* are baked in at build time.
+  ssr:
+    <<: *hardening
+    image: ${REGISTRY:?}/myapp/ssr/${ENVIRONMENT:?}:${SSR_TAG:-unset}
+    environment:
+      PORT: "3000"
+      HOST: 0.0.0.0
+      TZ: ${TZ:-UTC}
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${SSR_HOST_PORT:-8083}:3000"
+    read_only: true
+    tmpfs: [/tmp]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 512M }
+
+  # ---------------------------------------------------------------- my-worker
+  # A Python service. Its runtime env is written by CI from Vault (env/worker.env).
+  worker:
+    <<: *hardening
+    image: ${REGISTRY:?}/myapp/worker/${ENVIRONMENT:?}:${WORKER_TAG:-unset}
+    env_file:
+      - path: env/worker.env             # written by CI from Vault on the first worker deploy
+        required: false
+    environment:
+      API_HOST: 0.0.0.0
+      API_PORT: "9221"
+      DATA_DIR: /data
+      TZ: ${TZ:-UTC}
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${WORKER_HOST_PORT:-9221}:9221"
+    volumes:
+      - ${WORKER_DATA_DIR:-./data/worker}:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9221/', timeout=4).status < 500 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits: { cpus: "2.0", memory: 2G }
+
+  # ------------------------------------------------------ database (optional)
+  # For a server without its own PostgreSQL: COMPOSE_PROFILES=db in .env.
+  # Then PGHOST=postgres in Vault, and POSTGRES_PASSWORD here = PGPASSWORD in Vault.
+  postgres:
+    <<: *hardening
+    profiles: [db]
+    image: ${REGISTRY:?}/library/postgres:16
+    cap_drop: []          # the official image needs to switch users at start
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-myapp}
+      POSTGRES_USER: ${POSTGRES_USER:-myapp}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      - ${POSTGRES_DATA_DIR:-./data/postgres}:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Database backup before every API deploy (BACKUP_CMD in /opt/deploy/myapp.conf).
+  pgdump:
+    profiles: [tools]
+    image: ${REGISTRY:?}/library/postgres:16
+    env_file:
+      - path: env/db-backup.env         # PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE (read-only user is enough)
+        required: false
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    entrypoint: ["sh", "-c", 'exec pg_dump --no-owner -h "$$PGHOST" -p "$${PGPORT:-5432}" -U "$$PGUSER" "$$PGDATABASE"']
+    security_opt: ["no-new-privileges:true"]
+

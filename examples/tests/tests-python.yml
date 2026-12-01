@@ -1,0 +1,101 @@
+# Reusable tests for my-worker, called by pr-checks.yml (the PR's code) and dev.yml
+# (the whole dev branch after a merge). Same steps as scripts/check.sh:
+# ruff, architecture rules, import contracts, pytest.
+#
+# Test ids in .github/quarantined-tests.txt never run on a PR (so they can not block a
+# merge); after a merge they run in their own job that reports and never fails.
+name: tests
+
+on:
+  workflow_call:
+    inputs:
+      base-sha:
+        description: Not used here (kept so every repo has the same interface)
+        type: string
+        default: ""
+      quarantine:
+        description: Also run the quarantined tests (report only)
+        type: boolean
+        default: false
+
+permissions: {}
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  check:
+    name: ruff + architecture + import contracts + pytest
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/nexus-login
+        with:
+          vault-url: ${{ vars.VAULT_ADDR }}
+          vault-role: myapp-read
+          docker: "false"
+          pip: "true"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .venv-ci
+          key: venv-ci-${{ runner.os }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('requirements/*.txt', 'scripts/check.sh') }}
+
+      - name: Checks (pip through Nexus pypi-group)
+        run: |
+          PYTEST_ADDOPTS="$(python .github/scripts/quarantine.py deselect)"
+          export PYTEST_ADDOPTS
+          scripts/check.sh --install
+
+  quarantine:
+    name: Quarantined tests (report only)
+    if: inputs.quarantine
+    needs: check   # reuses the cached .venv-ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/nexus-login
+        with:
+          vault-url: ${{ vars.VAULT_ADDR }}
+          vault-role: myapp-read
+          docker: "false"
+          pip: "true"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .venv-ci
+          key: venv-ci-${{ runner.os }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('requirements/*.txt', 'scripts/check.sh') }}
+
+      - name: Quarantined tests
+        run: |
+          if [ ! -x .venv-ci/bin/python ]; then
+            PYTEST_ADDOPTS="$(python .github/scripts/quarantine.py deselect)" scripts/check.sh --install > /dev/null
+          fi
+          if python .github/scripts/quarantine.py only | xargs .venv-ci/bin/python -m pytest -p no:cacheprovider; then
+            echo "::notice::All quarantined tests pass now. Remove them from .github/quarantined-tests.txt."
+          else
+            echo "::warning::Quarantined tests still fail (expected; this never blocks a deploy)."
+          fi
